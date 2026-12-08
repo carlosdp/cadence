@@ -1,8 +1,11 @@
 @preconcurrency import AVFoundation
+import CoreMedia
 import Foundation
 import Observation
 import os
 @preconcurrency import Speech
+
+// MARK: - Streaming Transcript Accumulator (for SpeechAnalyzer + hardened SFSpeechRecognizer fallback)
 
 public struct DictationTranscriptAccumulator: Sendable {
     public private(set) var committedParts: [String] = []
@@ -34,8 +37,8 @@ public struct DictationTranscriptAccumulator: Sendable {
         guard !trimmed.isEmpty else { return }
 
         if !currentPart.isEmpty {
-            // 1. Check if the recognizer dropped the beginning and only returned a tail/suffix of currentPart
-            //    (common after mid-hold pauses or on finalization). Preserve the leading prefix without duplicating.
+            // 1. Check if the recognizer dropped the beginning of currentPart and returned only a tail/suffix
+            //    (including fuzzy matches where the first word of the remaining half was slightly revised).
             if let preservedPrefix = Self.extractPrefixBeforeSuffixMatch(previous: currentPart, incoming: trimmed) {
                 committedParts.append(preservedPrefix)
                 currentPart = trimmed
@@ -85,49 +88,64 @@ public struct DictationTranscriptAccumulator: Sendable {
     }
 
     /// Detects when `incoming` starts by matching a non-leading suffix of `previous`
-    /// (meaning the recognizer truncated the first part of `previous` and kept/extended only the second half).
-    /// Returns the raw leading prefix of `previous` to commit, or `nil` if not a suffix truncation.
+    /// (meaning the recognizer dropped the first part of `previous` and kept/extended only the second half).
+    /// Handles BOTH exact suffix matches AND fuzzy matches where 1-2 words at the seam were revised
+    /// (e.g. "It allows you..." -> "And allows you..." or "Allows you...").
     private static func extractPrefixBeforeSuffixMatch(previous: String, incoming: String) -> String? {
         let prevTokens = tokenizedSpans(previous)
         let nextWords = normalizedWords(incoming)
 
         guard prevTokens.count >= 5, nextWords.count >= 2 else { return nil }
 
-        // If incoming still starts from the very beginning of previous, it's NOT a dropped-prefix suffix match.
+        // If incoming still matches the opening of previous, the prefix wasn't dropped.
         let leadCheckCount = min(2, min(prevTokens.count, nextWords.count))
         if (0..<leadCheckCount).allSatisfy({ prevTokens[$0].normalized == nextWords[$0] }) {
             return nil
         }
 
-        // Look for the earliest position k >= 2 in previous where the remaining tail of previous
-        // aligns with the beginning of incoming (allowing minor trailing word edits).
         let maxStart = prevTokens.count - 2
         guard maxStart >= 2 else { return nil }
+
+        var bestStartIdx: Int?
+        var bestScore: Double = 0
 
         for startIdx in 2...maxStart {
             let tailCount = prevTokens.count - startIdx
             let compareLen = min(tailCount, nextWords.count)
             guard compareLen >= 2 else { continue }
 
-            // Require the first 2 words at startIdx to match the start of incoming cleanly
-            guard prevTokens[startIdx].normalized == nextWords[0],
-                  prevTokens[startIdx + 1].normalized == nextWords[1] else {
-                continue
-            }
+            // Require an aligned seam at startIdx:
+            // - Exact seam: prev[startIdx] == next[0] && prev[startIdx+1] == next[1]
+            // - 1-word substitution seam (e.g. "It allows you" -> "And allows you"):
+            //   prev[startIdx+1] == next[1] && prev[startIdx+2] == next[2]
+            let exactSeamLead = prevTokens[startIdx].normalized == nextWords[0]
+                && prevTokens[startIdx + 1].normalized == nextWords[1]
+            let substitutionSeamLead = compareLen >= 3
+                && prevTokens[startIdx + 1].normalized == nextWords[1]
+                && prevTokens[startIdx + 2].normalized == nextWords[2]
 
-            // Verify high ordered match across the overlapping tail
+            guard exactSeamLead || substitutionSeamLead else { continue }
+
             let prevTail = prevTokens[startIdx..<(startIdx + compareLen)].map(\.normalized)
             let nextHead = Array(nextWords[0..<compareLen])
             let lcs = longestCommonSubsequenceLength(prevTail, nextHead)
             let ratio = Double(lcs) / Double(compareLen)
-            if ratio >= 0.75 {
-                let prefixSlice = previous[..<prevTokens[startIdx].range.lowerBound]
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                return prefixSlice.isEmpty ? nil : prefixSlice
+
+            let threshold: Double = exactSeamLead ? 0.75 : 0.78
+            if ratio >= threshold {
+                // Favor higher precision ratio first, exact seam alignment, and longer matched tails
+                let score = (ratio * 100.0) + (exactSeamLead ? 5.0 : 0.0) + Double(lcs) * 0.1
+                if score > bestScore {
+                    bestScore = score
+                    bestStartIdx = startIdx
+                }
             }
         }
 
-        return nil
+        guard let splitIdx = bestStartIdx else { return nil }
+        let prefixSlice = previous[..<prevTokens[splitIdx].range.lowerBound]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return prefixSlice.isEmpty ? nil : prefixSlice
     }
 
     private static func shouldCommitPreviousAsReset(
@@ -151,8 +169,17 @@ public struct DictationTranscriptAccumulator: Sendable {
             }
         }
 
-        // B. Severe utterance shrinkage / collapse (e.g., 18-word partial suddenly replaced by 1-3 words
-        //    after a pause — happens even when SFSpeechRecognizer resets timestamps to 0 or near-0!)
+        // B. Short 2-3 word pre-pause utterance completely replaced by disjoint new words
+        if prevWords.count >= 2 && prevWords.count <= 3 && nextWords.count >= 2 {
+            let prevSet = Set(prevWords)
+            let nextSet = Set(nextWords)
+            if prevSet.isDisjoint(with: nextSet) {
+                return true
+            }
+        }
+
+        // C. Severe utterance shrinkage / collapse (e.g., 18-word partial suddenly replaced by 1-3 words
+        //    after a pause — happens even when SFSpeechRecognizer resets timestamps to 0 or near-0)
         if prevWords.count >= 4 {
             let droppedCount = prevWords.count - nextWords.count
             let isExactPrefixBacktrack = nextWords.count >= 3
@@ -165,10 +192,9 @@ public struct DictationTranscriptAccumulator: Sendable {
             }
         }
 
-        // C. Disjoint replacement of comparable or greater length (check ordered LCS & content words,
-        //    so shared English stop words like "I", "the", "and" never trick us into overwriting!)
+        // D. Disjoint replacement of comparable or greater length (check ordered LCS & content words,
+        //    so shared English stop words like "I", "the", "and" never trick us into overwriting)
         if prevWords.count >= 4 && nextWords.count >= 3 {
-            // If incoming starts with an exact 2-word anchor from the start of previous, check ordered preservation
             let lcsLen = longestCommonSubsequenceLength(prevWords, nextWords)
             let lcsRatio = Double(lcsLen) / Double(prevWords.count)
 
@@ -182,8 +208,6 @@ public struct DictationTranscriptAccumulator: Sendable {
                 contentLcsRatio = Double(contentLcs) / Double(prevContent.count)
             }
 
-            // A genuine progressive update preserves >= 50% of previous words in order.
-            // A fresh post-pause utterance loses the previous sentence's ordered sequence.
             if lcsRatio < 0.45 && contentLcsRatio < 0.45 {
                 return true
             }
@@ -281,7 +305,6 @@ public struct DictationTranscriptAccumulator: Sendable {
 
     private static func longestCommonSubsequenceLength(_ a: [String], _ b: [String]) -> Int {
         guard !a.isEmpty, !b.isEmpty else { return 0 }
-        // Cap DP size to stay fast even on very long dictations
         let xs = a.count > 120 ? Array(a.prefix(120)) : a
         let ys = b.count > 160 ? Array(b.prefix(160)) : b
 
@@ -304,7 +327,160 @@ public struct DictationTranscriptAccumulator: Sendable {
     }
 }
 
-private final class AudioTapBridge: @unchecked Sendable {
+// MARK: - Streaming SpeechAnalyzer Final/Volatile Transcript Builder
+
+public struct StreamingSpeechBuffer: Sendable {
+    public private(set) var finalizedText: String = ""
+    public private(set) var volatileText: String = ""
+    private var lastFinalizedEndSeconds: Double = -1
+
+    public init() {}
+
+    public var combinedTranscript: String {
+        Self.joinChunks(finalizedText, volatileText)
+    }
+
+    public mutating func ingest(text: String, isFinal: Bool, rangeStartSeconds: Double?, rangeEndSeconds: Double?) {
+        if isFinal {
+            // Guard against duplicate overlapping final chunks
+            if let endSec = rangeEndSeconds, endSec <= lastFinalizedEndSeconds + 0.01, !finalizedText.isEmpty {
+                volatileText = ""
+                return
+            }
+            if let endSec = rangeEndSeconds {
+                lastFinalizedEndSeconds = max(lastFinalizedEndSeconds, endSec)
+            }
+            finalizedText = Self.joinChunks(finalizedText, text)
+            volatileText = ""
+        } else {
+            volatileText = text
+        }
+    }
+
+    public mutating func reset() {
+        finalizedText = ""
+        volatileText = ""
+        lastFinalizedEndSeconds = -1
+    }
+
+    private static func joinChunks(_ lhs: String, _ rhs: String) -> String {
+        let a = lhs.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = rhs.trimmingCharacters(in: .whitespacesAndNewlines)
+        if a.isEmpty { return b }
+        if b.isEmpty { return a }
+        if let firstChar = b.first, ".,!?;:)]}".contains(firstChar) {
+            return a + b
+        }
+        return a + " " + b
+    }
+}
+
+// MARK: - Audio Capture Bridges
+
+private final class PCMBufferConverter: @unchecked Sendable {
+    private let converter: AVAudioConverter?
+    private let targetFormat: AVAudioFormat
+
+    init?(sourceFormat: AVAudioFormat, targetFormat: AVAudioFormat) {
+        self.targetFormat = targetFormat
+        if sourceFormat == targetFormat {
+            self.converter = nil
+        } else {
+            guard let converter = AVAudioConverter(from: sourceFormat, to: targetFormat) else {
+                return nil
+            }
+            self.converter = converter
+        }
+    }
+
+    func convert(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let converter else {
+            return Self.copyPCMBuffer(buffer)
+        }
+        let ratio = targetFormat.sampleRate / buffer.format.sampleRate
+        let outputCapacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 32
+        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outputCapacity) else {
+            return nil
+        }
+        var error: NSError?
+        var providedInput = false
+        let status = converter.convert(to: outputBuffer, error: &error) { _, outStatus in
+            if providedInput {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            providedInput = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+        guard error == nil, status != .error, outputBuffer.frameLength > 0 else {
+            return nil
+        }
+        return outputBuffer
+    }
+
+    static func copyPCMBuffer(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else {
+            return nil
+        }
+        copy.frameLength = buffer.frameLength
+        let channelCount = Int(buffer.format.channelCount)
+        let frameLength = Int(buffer.frameLength)
+        if let src = buffer.floatChannelData, let dst = copy.floatChannelData {
+            for ch in 0..<channelCount {
+                dst[ch].update(from: src[ch], count: frameLength)
+            }
+            return copy
+        }
+        if let src = buffer.int16ChannelData, let dst = copy.int16ChannelData {
+            for ch in 0..<channelCount {
+                dst[ch].update(from: src[ch], count: frameLength)
+            }
+            return copy
+        }
+        return nil
+    }
+}
+
+private final class AnalyzerAudioTapBridge: @unchecked Sendable {
+    private let converter: PCMBufferConverter
+    private let inputContinuation: AsyncStream<AnalyzerInput>.Continuation
+    private let onLevel: @Sendable (Float) -> Void
+
+    init(
+        converter: PCMBufferConverter,
+        inputContinuation: AsyncStream<AnalyzerInput>.Continuation,
+        onLevel: @escaping @Sendable (Float) -> Void
+    ) {
+        self.converter = converter
+        self.inputContinuation = inputContinuation
+        self.onLevel = onLevel
+    }
+
+    func process(buffer: AVAudioPCMBuffer) {
+        if let converted = converter.convert(buffer) {
+            inputContinuation.yield(AnalyzerInput(buffer: converted))
+        }
+        onLevel(Self.computeNormalizedLevel(buffer))
+    }
+
+    static func computeNormalizedLevel(_ buffer: AVAudioPCMBuffer) -> Float {
+        guard let channelData = buffer.floatChannelData?[0] else { return 0 }
+        let frameLength = Int(buffer.frameLength)
+        guard frameLength > 0 else { return 0 }
+
+        var sumSquares: Float = 0
+        for i in 0..<frameLength {
+            let sample = channelData[i]
+            sumSquares += sample * sample
+        }
+        let rms = sqrt(sumSquares / Float(frameLength))
+        let decibels = 20 * log10(max(rms, 0.000_01))
+        return max(0, min(1, (decibels + 52) / 42))
+    }
+}
+
+private final class LegacyAudioTapBridge: @unchecked Sendable {
     private struct State {
         var request: SFSpeechAudioBufferRecognitionRequest?
         var pendingBuffers: [AVAudioPCMBuffer] = []
@@ -323,8 +499,6 @@ private final class AudioTapBridge: @unchecked Sendable {
         self.onLevel = onLevel
     }
 
-    /// Temporarily buffers incoming PCM frames while a continuation recognition request spins up,
-    /// so zero milliseconds of speech are lost across a mid-hold task rollover.
     func beginBufferingForRollover() {
         stateLock.withLock { state in
             state.request = nil
@@ -353,7 +527,7 @@ private final class AudioTapBridge: @unchecked Sendable {
             if let req = state.request {
                 return req
             }
-            if state.bufferingPaused, let copy = Self.copyPCMBuffer(buffer) {
+            if state.bufferingPaused, let copy = PCMBufferConverter.copyPCMBuffer(buffer) {
                 state.pendingBuffers.append(copy)
                 if state.pendingBuffers.count > maxPendingBuffers {
                     state.pendingBuffers.removeFirst(state.pendingBuffers.count - maxPendingBuffers)
@@ -363,52 +537,20 @@ private final class AudioTapBridge: @unchecked Sendable {
         }
 
         activeRequest?.append(buffer)
-
-        guard let channelData = buffer.floatChannelData?[0] else { return }
-        let frameLength = Int(buffer.frameLength)
-        guard frameLength > 0 else { return }
-
-        var sumSquares: Float = 0
-        for i in 0..<frameLength {
-            let sample = channelData[i]
-            sumSquares += sample * sample
-        }
-        let rms = sqrt(sumSquares / Float(frameLength))
-        let decibels = 20 * log10(max(rms, 0.000_01))
-        let normalized = max(0, min(1, (decibels + 52) / 42))
-        onLevel(normalized)
-    }
-
-    private static func copyPCMBuffer(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-        guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else {
-            return nil
-        }
-        copy.frameLength = buffer.frameLength
-        let channelCount = Int(buffer.format.channelCount)
-        let frameLength = Int(buffer.frameLength)
-        if let src = buffer.floatChannelData, let dst = copy.floatChannelData {
-            for ch in 0..<channelCount {
-                dst[ch].update(from: src[ch], count: frameLength)
-            }
-            return copy
-        }
-        if let src = buffer.int16ChannelData, let dst = copy.int16ChannelData {
-            for ch in 0..<channelCount {
-                dst[ch].update(from: src[ch], count: frameLength)
-            }
-            return copy
-        }
-        return nil
+        onLevel(AnalyzerAudioTapBridge.computeNormalizedLevel(buffer))
     }
 }
 
 private struct RecognitionCallbackPayload: Sendable {
+    let taskToken: UUID
     let transcript: String?
     let firstSegmentTimestamp: TimeInterval?
     let lastSegmentEndTimestamp: TimeInterval?
     let isFinal: Bool
     let hasError: Bool
 }
+
+// MARK: - SpeechDictationService
 
 @Observable
 @MainActor
@@ -420,36 +562,66 @@ public final class SpeechDictationService {
     public private(set) var statusError: String?
     public private(set) var isUsingOnDeviceRecognition = true
 
-    private let speechRecognizer: SFSpeechRecognizer?
+    private enum ActiveEngine {
+        case none
+        case speechAnalyzer
+        case legacyRecognizer
+    }
+
+    private var activeEngine: ActiveEngine = .none
+    private let preferredLocale: Locale
+    private let legacySpeechRecognizer: SFSpeechRecognizer?
     private let audioEngine = AVAudioEngine()
-    private var audioTapBridge: AudioTapBridge?
-    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
-    private var recognitionTask: SFSpeechRecognitionTask?
-    private var accumulator = DictationTranscriptAccumulator()
-    private var finalResultContinuation: CheckedContinuation<String, Never>?
-    private var finalizeTimeoutTask: Task<Void, Never>?
-    private var restartTask: Task<Void, Never>?
     private var sessionToken = UUID()
-    private var activeTaskToken = UUID()
-    private var midHoldRestartCount = 0
+
+    // Modern iOS 26/27 SpeechAnalyzer + SpeechTranscriber state
+    private var resolvedAnalyzerLocale: Locale?
+    private var isAnalyzerAssetInstalled = false
+    private var assetPrepTask: Task<Void, Never>?
+    private var speechAnalyzer: SpeechAnalyzer?
+    private var analyzerInputContinuation: AsyncStream<AnalyzerInput>.Continuation?
+    private var analyzerResultsTask: Task<Void, Never>?
+    private var streamingBuffer = StreamingSpeechBuffer()
+
+    // Hardened SFSpeechRecognizer fallback state (strict FIFO event stream)
+    private var legacyAudioTapBridge: LegacyAudioTapBridge?
+    private var legacyRecognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var legacyRecognitionTask: SFSpeechRecognitionTask?
+    private var legacyEventContinuation: AsyncStream<RecognitionCallbackPayload>.Continuation?
+    private var legacyEventConsumerTask: Task<Void, Never>?
+    private var legacyAccumulator = DictationTranscriptAccumulator()
+    private var legacyFinalResultContinuation: CheckedContinuation<String, Never>?
+    private var legacyFinalizeTimeoutTask: Task<Void, Never>?
+    private var legacyRestartTask: Task<Void, Never>?
+    private var legacyActiveTaskToken = UUID()
+    private var legacyMidHoldRestartCount = 0
 
     public init(locale: Locale = .current) {
+        self.preferredLocale = locale
         if let recognizer = SFSpeechRecognizer(locale: locale) {
-            self.speechRecognizer = recognizer
+            self.legacySpeechRecognizer = recognizer
         } else {
-            self.speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+            self.legacySpeechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
         }
     }
 
     public var supportsOnDeviceRecognition: Bool {
-        speechRecognizer?.supportsOnDeviceRecognition ?? false
+        isAnalyzerAssetInstalled || (legacySpeechRecognizer?.supportsOnDeviceRecognition ?? false)
+    }
+
+    /// Pre-checks and installs Apple's on-device SpeechTranscriber model in the background on app launch
+    /// so long uninterrupted dictations use SpeechAnalyzer with zero mid-utterance resets.
+    public func prepareEngine() {
+        guard assetPrepTask == nil else { return }
+        assetPrepTask = Task { [weak self] in
+            await self?.prepareSpeechAnalyzerAsset()
+        }
     }
 
     public func requestPermissions() async -> Bool {
         statusError = nil
 
         let speechStatus = await Self.requestSpeechAuthorization()
-
         guard speechStatus == .authorized else {
             statusError = "Enable Speech Recognition in Settings to dictate."
             return false
@@ -470,20 +642,255 @@ public final class SpeechDictationService {
         let granted = await requestPermissions()
         guard granted else { return false }
 
-        guard let recognizer = speechRecognizer, recognizer.isAvailable else {
+        teardownAllEngines()
+        statusError = nil
+        liveTranscript = ""
+        audioLevel = 0
+
+        let currentSessionToken = UUID()
+        sessionToken = currentSessionToken
+
+        // Prefer iOS 26/27 SpeechAnalyzer + SpeechTranscriber whenever its on-device model is installed
+        if await refreshAnalyzerAvailability(), let locale = resolvedAnalyzerLocale {
+            if await startSpeechAnalyzerDictation(locale: locale, sessionToken: currentSessionToken) {
+                return true
+            }
+            // Fall through cleanly to hardened SFSpeechRecognizer if SpeechAnalyzer fails to initialize
+            teardownAllEngines()
+            sessionToken = currentSessionToken
+        }
+
+        return startLegacyDictation(sessionToken: currentSessionToken)
+    }
+
+    public func stopDictation() async -> String {
+        guard isRecording else { return "" }
+
+        let stoppingSessionToken = sessionToken
+        isRecording = false
+        isFinalizing = true
+        audioLevel = 0
+
+        // Brief grace window so the final trailing syllable spoken right as the finger lifts isn't clipped
+        try? await Task.sleep(for: .milliseconds(150))
+        guard sessionToken == stoppingSessionToken else { return "" }
+
+        let result: String
+        switch activeEngine {
+        case .speechAnalyzer:
+            result = await stopSpeechAnalyzerDictation()
+        case .legacyRecognizer:
+            result = await stopLegacyDictation()
+        case .none:
+            result = ""
+        }
+
+        teardownAllEngines()
+        isFinalizing = false
+        liveTranscript = ""
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public func cancelDictation() {
+        sessionToken = UUID()
+        legacyActiveTaskToken = UUID()
+        legacyFinalizeTimeoutTask?.cancel()
+        legacyFinalizeTimeoutTask = nil
+        legacyRestartTask?.cancel()
+        legacyRestartTask = nil
+
+        if let continuation = legacyFinalResultContinuation {
+            legacyFinalResultContinuation = nil
+            continuation.resume(returning: "")
+        }
+
+        let analyzerToCancel = speechAnalyzer
+        teardownAllEngines()
+        if let analyzerToCancel {
+            Task {
+                await analyzerToCancel.cancelAndFinishNow()
+            }
+        }
+
+        isRecording = false
+        isFinalizing = false
+        audioLevel = 0
+        liveTranscript = ""
+    }
+
+    // MARK: - Engine 1: Modern iOS 26/27 SpeechAnalyzer + SpeechTranscriber
+
+    private func prepareSpeechAnalyzerAsset() async {
+        guard SpeechTranscriber.isAvailable else { return }
+
+        let locale = await Self.resolveTranscriberLocale(preferred: preferredLocale)
+        guard let locale else { return }
+        resolvedAnalyzerLocale = locale
+
+        let probe = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
+        let status = await AssetInventory.status(forModules: [probe])
+        if status == .installed {
+            isAnalyzerAssetInstalled = true
+            return
+        }
+        guard status == .supported || status == .downloading else { return }
+
+        _ = try? await AssetInventory.reserve(locale: locale)
+        if let request = try? await AssetInventory.assetInstallationRequest(supporting: [probe]) {
+            try? await request.downloadAndInstall()
+        }
+
+        let updatedStatus = await AssetInventory.status(forModules: [probe])
+        isAnalyzerAssetInstalled = (updatedStatus == .installed)
+    }
+
+    private func refreshAnalyzerAvailability() async -> Bool {
+        guard SpeechTranscriber.isAvailable else { return false }
+        if isAnalyzerAssetInstalled && resolvedAnalyzerLocale != nil {
+            return true
+        }
+        let locale = if let existing = resolvedAnalyzerLocale {
+            existing
+        } else {
+            await Self.resolveTranscriberLocale(preferred: preferredLocale)
+        }
+        guard let locale else { return false }
+        resolvedAnalyzerLocale = locale
+
+        let probe = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
+        let status = await AssetInventory.status(forModules: [probe])
+        isAnalyzerAssetInstalled = (status == .installed)
+        if status == .supported {
+            // Kick off background installation for next dictation if not already running
+            prepareEngine()
+        }
+        return isAnalyzerAssetInstalled
+    }
+
+    private func startSpeechAnalyzerDictation(locale: Locale, sessionToken: UUID) async -> Bool {
+        do {
+            let audioSession = AVAudioSession.sharedInstance()
+            try audioSession.setCategory(
+                .playAndRecord,
+                mode: .measurement,
+                options: [.defaultToSpeaker, .allowBluetoothHFP, .duckOthers]
+            )
+            try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+            audioEngine.reset()
+
+            let inputNode = audioEngine.inputNode
+            let recordingFormat = inputNode.outputFormat(forBus: 0)
+            guard recordingFormat.sampleRate > 0, recordingFormat.channelCount > 0 else {
+                statusError = "Microphone input is unavailable."
+                return false
+            }
+
+            let transcriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
+            guard let targetFormat = await SpeechAnalyzer.bestAvailableAudioFormat(
+                compatibleWith: [transcriber],
+                considering: recordingFormat
+            ),
+            let converter = PCMBufferConverter(sourceFormat: recordingFormat, targetFormat: targetFormat) else {
+                return false
+            }
+
+            streamingBuffer.reset()
+            let (inputStream, inputContinuation) = AsyncStream<AnalyzerInput>.makeStream(
+                bufferingPolicy: .bufferingNewest(128)
+            )
+            self.analyzerInputContinuation = inputContinuation
+
+            // Start capturing audio immediately into the stream buffer before prepareToAnalyze
+            // so the very first spoken syllables on finger-down are never clipped.
+            let bridge = AnalyzerAudioTapBridge(
+                converter: converter,
+                inputContinuation: inputContinuation
+            ) { [weak self] level in
+                Task { @MainActor [weak self] in
+                    guard let self, self.sessionToken == sessionToken, self.isRecording else { return }
+                    self.audioLevel = (self.audioLevel * 0.55) + (level * 0.45)
+                }
+            }
+
+            Self.installAnalyzerAudioTap(on: inputNode, format: recordingFormat, bridge: bridge)
+            audioEngine.prepare()
+            try audioEngine.start()
+
+            let options = SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .lingering)
+            let analyzer = SpeechAnalyzer(modules: [transcriber], options: options)
+            try await analyzer.prepareToAnalyze(in: targetFormat)
+
+            guard self.sessionToken == sessionToken else {
+                await analyzer.cancelAndFinishNow()
+                return false
+            }
+
+            self.speechAnalyzer = analyzer
+            self.isUsingOnDeviceRecognition = true
+            self.activeEngine = .speechAnalyzer
+
+            analyzerResultsTask = Task { @MainActor [weak self] in
+                do {
+                    for try await result in transcriber.results {
+                        guard let self, self.sessionToken == sessionToken else { break }
+                        let chunk = String(result.text.characters)
+                        let startSec = result.range.start.isNumeric ? result.range.start.seconds : nil
+                        let endSec = result.range.end.isNumeric ? result.range.end.seconds : nil
+                        self.streamingBuffer.ingest(
+                            text: chunk,
+                            isFinal: result.isFinal,
+                            rangeStartSeconds: startSec,
+                            rangeEndSeconds: endSec
+                        )
+                        self.liveTranscript = self.streamingBuffer.combinedTranscript
+                    }
+                } catch {
+                    // Stream finished or cancelled
+                }
+            }
+
+            try await analyzer.start(inputSequence: inputStream)
+            isRecording = true
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func stopSpeechAnalyzerDictation() async -> String {
+        stopAudioInput()
+        analyzerInputContinuation?.finish()
+        analyzerInputContinuation = nil
+
+        if let analyzer = speechAnalyzer {
+            try? await analyzer.finalizeAndFinishThroughEndOfInput()
+        }
+
+        if let resultsTask = analyzerResultsTask {
+            // Wait up to 900ms for the final results stream to drain cleanly
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await resultsTask.value }
+                group.addTask { try? await Task.sleep(for: .milliseconds(900)) }
+                await group.next()
+                group.cancelAll()
+            }
+        }
+
+        let transcript = streamingBuffer.combinedTranscript
+        streamingBuffer.reset()
+        return transcript
+    }
+
+    // MARK: - Engine 2: Hardened On-Device SFSpeechRecognizer Fallback (strict FIFO queue)
+
+    private func startLegacyDictation(sessionToken: UUID) -> Bool {
+        guard let recognizer = legacySpeechRecognizer, recognizer.isAvailable else {
             statusError = "On-device speech recognizer is currently unavailable."
             return false
         }
 
-        teardownAudioAndTask()
-        statusError = nil
-        accumulator.reset()
-        liveTranscript = ""
-        audioLevel = 0
-        midHoldRestartCount = 0
-
-        let currentSessionToken = UUID()
-        sessionToken = currentSessionToken
+        legacyAccumulator.reset()
+        legacyMidHoldRestartCount = 0
 
         do {
             let audioSession = AVAudioSession.sharedInstance()
@@ -499,95 +906,69 @@ public final class SpeechDictationService {
             let recordingFormat = inputNode.outputFormat(forBus: 0)
             guard recordingFormat.sampleRate > 0, recordingFormat.channelCount > 0 else {
                 statusError = "Microphone input is unavailable."
-                teardownAudioAndTask()
+                teardownAllEngines()
                 return false
             }
 
-            let initialRequest = makeRecognitionRequest(for: recognizer)
-            let bridge = AudioTapBridge(initialRequest: initialRequest) { [weak self] level in
+            let (eventStream, eventContinuation) = AsyncStream<RecognitionCallbackPayload>.makeStream()
+            self.legacyEventContinuation = eventContinuation
+            self.legacyEventConsumerTask = Task { @MainActor [weak self] in
+                for await payload in eventStream {
+                    guard let self, self.sessionToken == sessionToken else { break }
+                    self.handleLegacyRecognitionPayload(payload, sessionToken: sessionToken)
+                }
+            }
+
+            let initialRequest = makeLegacyRecognitionRequest(for: recognizer)
+            let bridge = LegacyAudioTapBridge(initialRequest: initialRequest) { [weak self] level in
                 Task { @MainActor [weak self] in
-                    guard let self, self.sessionToken == currentSessionToken, self.isRecording else { return }
+                    guard let self, self.sessionToken == sessionToken, self.isRecording else { return }
                     self.audioLevel = (self.audioLevel * 0.55) + (level * 0.45)
                 }
             }
-            self.audioTapBridge = bridge
+            self.legacyAudioTapBridge = bridge
 
-            Self.installAudioTap(on: inputNode, format: recordingFormat, bridge: bridge)
+            Self.installLegacyAudioTap(on: inputNode, format: recordingFormat, bridge: bridge)
 
             audioEngine.prepare()
             try audioEngine.start()
 
+            activeEngine = .legacyRecognizer
             isRecording = true
-            startRecognitionSegment(
+            startLegacyRecognitionSegment(
                 recognizer: recognizer,
                 request: initialRequest,
-                sessionToken: currentSessionToken
+                eventContinuation: eventContinuation
             )
             return true
         } catch {
             statusError = "Couldn't start dictation: \(error.localizedDescription)"
-            teardownAudioAndTask()
+            teardownAllEngines()
             return false
         }
     }
 
-    public func stopDictation() async -> String {
-        guard isRecording else { return "" }
-
-        let stoppingSessionToken = sessionToken
-        isRecording = false
-        isFinalizing = true
-        audioLevel = 0
-        restartTask?.cancel()
-        restartTask = nil
-
-        // Brief grace window so the final trailing syllable spoken right as the finger lifts isn't clipped
-        try? await Task.sleep(for: .milliseconds(120))
-        guard sessionToken == stoppingSessionToken else { return "" }
+    private func stopLegacyDictation() async -> String {
+        legacyRestartTask?.cancel()
+        legacyRestartTask = nil
 
         stopAudioInput()
-        recognitionRequest?.endAudio()
+        legacyRecognitionRequest?.endAudio()
 
         let finalText = await withCheckedContinuation { (continuation: CheckedContinuation<String, Never>) in
-            self.finalResultContinuation = continuation
-            self.finalizeTimeoutTask?.cancel()
-            self.finalizeTimeoutTask = Task { @MainActor [weak self] in
+            self.legacyFinalResultContinuation = continuation
+            self.legacyFinalizeTimeoutTask?.cancel()
+            self.legacyFinalizeTimeoutTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(750))
-                self?.completeFinalizationIfWaiting()
+                self?.completeLegacyFinalizationIfWaiting()
             }
         }
 
-        teardownAudioAndTask()
-        isFinalizing = false
-
-        let cleaned = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
-        accumulator.reset()
-        liveTranscript = ""
-        return cleaned
+        legacyAccumulator.reset()
+        return finalText
     }
 
-    public func cancelDictation() {
-        sessionToken = UUID()
-        activeTaskToken = UUID()
-        finalizeTimeoutTask?.cancel()
-        finalizeTimeoutTask = nil
-        restartTask?.cancel()
-        restartTask = nil
-
-        if let continuation = finalResultContinuation {
-            finalResultContinuation = nil
-            continuation.resume(returning: "")
-        }
-
-        teardownAudioAndTask()
-        isRecording = false
-        isFinalizing = false
-        audioLevel = 0
-        accumulator.reset()
-        liveTranscript = ""
-    }
-
-    private func makeRecognitionRequest(for recognizer: SFSpeechRecognizer) -> SFSpeechAudioBufferRecognitionRequest {
+    private func makeLegacyRecognitionRequest(for recognizer: SFSpeechRecognizer) -> SFSpeechAudioBufferRecognitionRequest {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
@@ -602,109 +983,108 @@ public final class SpeechDictationService {
         return request
     }
 
-    private func startRecognitionSegment(
+    private func startLegacyRecognitionSegment(
         recognizer: SFSpeechRecognizer,
         request: SFSpeechAudioBufferRecognitionRequest,
-        sessionToken: UUID
+        eventContinuation: AsyncStream<RecognitionCallbackPayload>.Continuation
     ) {
         let taskToken = UUID()
-        activeTaskToken = taskToken
-        recognitionRequest = request
-        audioTapBridge?.updateRequest(request)
+        legacyActiveTaskToken = taskToken
+        legacyRecognitionRequest = request
+        legacyAudioTapBridge?.updateRequest(request)
 
-        recognitionTask = Self.startRecognitionTask(recognizer: recognizer, request: request) { [weak self] payload in
-            Task { @MainActor [weak self] in
-                self?.handleRecognitionPayload(
-                    payload,
-                    sessionToken: sessionToken,
-                    taskToken: taskToken
-                )
-            }
-        }
+        legacyRecognitionTask = Self.startLegacyRecognitionTask(
+            recognizer: recognizer,
+            request: request,
+            taskToken: taskToken,
+            eventContinuation: eventContinuation
+        )
     }
 
-    private func handleRecognitionPayload(
+    private func handleLegacyRecognitionPayload(
         _ payload: RecognitionCallbackPayload,
-        sessionToken: UUID,
-        taskToken: UUID
+        sessionToken: UUID
     ) {
-        guard self.sessionToken == sessionToken, self.activeTaskToken == taskToken else { return }
+        guard self.sessionToken == sessionToken, self.legacyActiveTaskToken == payload.taskToken else { return }
 
         if let transcript = payload.transcript, !transcript.isEmpty {
-            accumulator.ingest(
+            legacyAccumulator.ingest(
                 transcript: transcript,
                 firstSegmentTimestamp: payload.firstSegmentTimestamp,
                 lastSegmentEndTimestamp: payload.lastSegmentEndTimestamp
             )
-            liveTranscript = accumulator.fullTranscript
+            liveTranscript = legacyAccumulator.fullTranscript
         }
 
         if payload.isFinal || payload.hasError {
             if isRecording {
-                // User is still holding the button after a pause — commit spoken text and roll over cleanly
-                accumulator.commitCurrent()
-                liveTranscript = accumulator.fullTranscript
-                scheduleMidHoldContinuation(sessionToken: sessionToken, afterError: payload.hasError)
+                legacyAccumulator.commitCurrent()
+                liveTranscript = legacyAccumulator.fullTranscript
+                scheduleLegacyMidHoldContinuation(sessionToken: sessionToken, afterError: payload.hasError)
             } else {
-                completeFinalizationIfWaiting()
+                completeLegacyFinalizationIfWaiting()
             }
         }
     }
 
-    private func scheduleMidHoldContinuation(sessionToken: UUID, afterError: Bool) {
+    private func scheduleLegacyMidHoldContinuation(sessionToken: UUID, afterError: Bool) {
         guard isRecording, self.sessionToken == sessionToken else { return }
-        guard midHoldRestartCount < 24 else { return }
-        midHoldRestartCount += 1
+        guard legacyMidHoldRestartCount < 24 else { return }
+        legacyMidHoldRestartCount += 1
 
-        let oldRequest = recognitionRequest
-        let oldTask = recognitionTask
-        recognitionRequest = nil
-        recognitionTask = nil
+        let oldRequest = legacyRecognitionRequest
+        let oldTask = legacyRecognitionTask
+        legacyRecognitionRequest = nil
+        legacyRecognitionTask = nil
 
-        // Immediately buffer incoming audio so zero speech is lost while rolling over
-        audioTapBridge?.beginBufferingForRollover()
+        legacyAudioTapBridge?.beginBufferingForRollover()
         oldRequest?.endAudio()
         oldTask?.cancel()
 
-        if !afterError, let recognizer = speechRecognizer, recognizer.isAvailable {
-            // Immediate 0ms rollover on clean pause finalization
-            let nextRequest = makeRecognitionRequest(for: recognizer)
-            startRecognitionSegment(
+        if !afterError,
+           let recognizer = legacySpeechRecognizer,
+           recognizer.isAvailable,
+           let eventContinuation = legacyEventContinuation {
+            let nextRequest = makeLegacyRecognitionRequest(for: recognizer)
+            startLegacyRecognitionSegment(
                 recognizer: recognizer,
                 request: nextRequest,
-                sessionToken: sessionToken
+                eventContinuation: eventContinuation
             )
             return
         }
 
-        restartTask?.cancel()
-        restartTask = Task { @MainActor [weak self] in
+        legacyRestartTask?.cancel()
+        legacyRestartTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(90))
             guard let self,
                   !Task.isCancelled,
                   self.isRecording,
                   self.sessionToken == sessionToken,
-                  let recognizer = self.speechRecognizer,
-                  recognizer.isAvailable else { return }
+                  let recognizer = self.legacySpeechRecognizer,
+                  recognizer.isAvailable,
+                  let eventContinuation = self.legacyEventContinuation else { return }
 
-            let nextRequest = self.makeRecognitionRequest(for: recognizer)
-            self.startRecognitionSegment(
+            let nextRequest = self.makeLegacyRecognitionRequest(for: recognizer)
+            self.startLegacyRecognitionSegment(
                 recognizer: recognizer,
                 request: nextRequest,
-                sessionToken: sessionToken
+                eventContinuation: eventContinuation
             )
         }
     }
 
-    private func completeFinalizationIfWaiting() {
-        finalizeTimeoutTask?.cancel()
-        finalizeTimeoutTask = nil
+    private func completeLegacyFinalizationIfWaiting() {
+        legacyFinalizeTimeoutTask?.cancel()
+        legacyFinalizeTimeoutTask = nil
 
-        guard let continuation = finalResultContinuation else { return }
-        finalResultContinuation = nil
-        accumulator.commitCurrent()
-        continuation.resume(returning: accumulator.fullTranscript)
+        guard let continuation = legacyFinalResultContinuation else { return }
+        legacyFinalResultContinuation = nil
+        legacyAccumulator.commitCurrent()
+        continuation.resume(returning: legacyAccumulator.fullTranscript)
     }
+
+    // MARK: - Shared Audio & Teardown
 
     private func stopAudioInput() {
         if audioEngine.isRunning {
@@ -713,16 +1093,41 @@ public final class SpeechDictationService {
         audioEngine.inputNode.removeTap(onBus: 0)
     }
 
-    private func teardownAudioAndTask() {
+    private func teardownAllEngines() {
         stopAudioInput()
-        audioTapBridge?.updateRequest(nil)
-        audioTapBridge = nil
-        recognitionRequest?.endAudio()
-        recognitionRequest = nil
-        recognitionTask?.cancel()
-        recognitionTask = nil
 
+        // SpeechAnalyzer teardown
+        analyzerInputContinuation?.finish()
+        analyzerInputContinuation = nil
+        analyzerResultsTask?.cancel()
+        analyzerResultsTask = nil
+        speechAnalyzer = nil
+        streamingBuffer.reset()
+
+        // Legacy SFSpeechRecognizer teardown
+        legacyAudioTapBridge?.updateRequest(nil)
+        legacyAudioTapBridge = nil
+        legacyRecognitionRequest?.endAudio()
+        legacyRecognitionRequest = nil
+        legacyRecognitionTask?.cancel()
+        legacyRecognitionTask = nil
+        legacyEventContinuation?.finish()
+        legacyEventContinuation = nil
+        legacyEventConsumerTask?.cancel()
+        legacyEventConsumerTask = nil
+        legacyAccumulator.reset()
+
+        activeEngine = .none
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    // MARK: - Nonisolated Helpers (prevent Swift 6 @MainActor assertion traps on background/audio threads)
+
+    nonisolated private static func resolveTranscriberLocale(preferred: Locale) async -> Locale? {
+        if let matched = await SpeechTranscriber.supportedLocale(equivalentTo: preferred) {
+            return matched
+        }
+        return await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US"))
     }
 
     nonisolated private static func requestSpeechAuthorization() async -> SFSpeechRecognizerAuthorizationStatus {
@@ -733,10 +1138,10 @@ public final class SpeechDictationService {
         }
     }
 
-    nonisolated private static func installAudioTap(
+    nonisolated private static func installAnalyzerAudioTap(
         on inputNode: AVAudioInputNode,
         format: AVAudioFormat,
-        bridge: AudioTapBridge
+        bridge: AnalyzerAudioTapBridge
     ) {
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
@@ -744,10 +1149,22 @@ public final class SpeechDictationService {
         }
     }
 
-    nonisolated private static func startRecognitionTask(
+    nonisolated private static func installLegacyAudioTap(
+        on inputNode: AVAudioInputNode,
+        format: AVAudioFormat,
+        bridge: LegacyAudioTapBridge
+    ) {
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            bridge.process(buffer: buffer)
+        }
+    }
+
+    nonisolated private static func startLegacyRecognitionTask(
         recognizer: SFSpeechRecognizer,
         request: SFSpeechAudioBufferRecognitionRequest,
-        onEvent: @escaping @Sendable (RecognitionCallbackPayload) -> Void
+        taskToken: UUID,
+        eventContinuation: AsyncStream<RecognitionCallbackPayload>.Continuation
     ) -> SFSpeechRecognitionTask {
         recognizer.recognitionTask(with: request) { result, error in
             let transcription = result?.bestTranscription
@@ -756,13 +1173,14 @@ public final class SpeechDictationService {
             let lastEndTS = segments.last.map { $0.timestamp + $0.duration }
 
             let payload = RecognitionCallbackPayload(
+                taskToken: taskToken,
                 transcript: transcription?.formattedString,
                 firstSegmentTimestamp: firstTS,
                 lastSegmentEndTimestamp: lastEndTS,
                 isFinal: result?.isFinal ?? false,
                 hasError: error != nil
             )
-            onEvent(payload)
+            eventContinuation.yield(payload)
         }
     }
 }

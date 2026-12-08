@@ -166,10 +166,53 @@ struct CadenceTests {
         )
         #expect(stopWordAcc.fullTranscript == "The problem with the policy is that the robot falls over when pushed And the other thing is that when we change the model the robot acts better")
 
-        // 6. Standard timestamp jump forward after a pause
+        // 6. Fuzzy seam suffix truncation (7-word opening dropped + first word of remaining 13-word tail slightly revised!)
+        var fuzzySuffixAcc = DictationTranscriptAccumulator()
+        fuzzySuffixAcc.ingest(
+            transcript: "This is a drafting tool for Duo. It allows you to draft article text on the go and pass it to an agent.",
+            firstSegmentTimestamp: 0.2,
+            lastSegmentEndTimestamp: 6.0
+        )
+        fuzzySuffixAcc.ingest(
+            transcript: "And allows you to draft article text on the go and pass it to an agent for publishing.",
+            firstSegmentTimestamp: 0.2,
+            lastSegmentEndTimestamp: 4.5
+        )
+        #expect(fuzzySuffixAcc.fullTranscript.contains("This is a drafting tool for Duo."))
+        #expect(fuzzySuffixAcc.fullTranscript.contains("pass it to an agent for publishing."))
+
+        // 7. Short 2-3 word phrase before pause is preserved when disjoint words follow
+        var shortPrePauseAcc = DictationTranscriptAccumulator()
+        shortPrePauseAcc.ingest(transcript: "For this project", firstSegmentTimestamp: 0, lastSegmentEndTimestamp: 0)
+        shortPrePauseAcc.ingest(transcript: "we want local AI editing", firstSegmentTimestamp: 0, lastSegmentEndTimestamp: 0)
+        #expect(shortPrePauseAcc.fullTranscript == "For this project we want local AI editing")
+
+        // 8. Standard timestamp jump forward after a pause
         acc.ingest(transcript: "create a good policy", firstSegmentTimestamp: 4.5, lastSegmentEndTimestamp: 5.8)
         acc.ingest(transcript: "create a good policy that can resist pushes", firstSegmentTimestamp: 4.5, lastSegmentEndTimestamp: 7.2)
         #expect(acc.fullTranscript == "I think we need to design a system create a good policy that can resist pushes")
+    }
+
+    @Test("StreamingSpeechBuffer accumulates finalized SpeechAnalyzer chunks without ever dropping earlier speech")
+    func streamingSpeechBufferPreservesAllChunks() {
+        var buffer = StreamingSpeechBuffer()
+
+        buffer.ingest(text: "This is Cadence", isFinal: false, rangeStartSeconds: 0.0, rangeEndSeconds: 1.2)
+        #expect(buffer.combinedTranscript == "This is Cadence")
+
+        buffer.ingest(text: "This is Cadence, a writing app.", isFinal: true, rangeStartSeconds: 0.0, rangeEndSeconds: 2.5)
+        #expect(buffer.combinedTranscript == "This is Cadence, a writing app.")
+
+        // Long pause followed by second utterance — volatile preview updates only the tail
+        buffer.ingest(text: "Optimized for iPhone", isFinal: false, rangeStartSeconds: 5.0, rangeEndSeconds: 6.4)
+        #expect(buffer.combinedTranscript == "This is Cadence, a writing app. Optimized for iPhone")
+
+        buffer.ingest(text: "Optimized for iPhone Duo.", isFinal: true, rangeStartSeconds: 5.0, rangeEndSeconds: 7.2)
+        #expect(buffer.combinedTranscript == "This is Cadence, a writing app. Optimized for iPhone Duo.")
+
+        // Duplicate final range does not double-append
+        buffer.ingest(text: "Optimized for iPhone Duo.", isFinal: true, rangeStartSeconds: 5.0, rangeEndSeconds: 7.2)
+        #expect(buffer.combinedTranscript == "This is Cadence, a writing app. Optimized for iPhone Duo.")
     }
 
     @Test("LocalLLMService rejects refusals, previous-block bleed, and truncated outputs")

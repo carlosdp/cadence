@@ -300,6 +300,7 @@ struct RootView: View {
             }
             .task {
                 llmService.prewarm()
+                speechService.prepareEngine()
             }
         }
     }
