@@ -1,0 +1,2 @@
+// Copy this file to Config/Local.xcconfig (gitignored) to sign for a physical device:
+// DEVELOPMENT_TEAM = YOUR_APPLE_TEAM_ID

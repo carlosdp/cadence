@@ -1,0 +1,32 @@
+# Xcode & Build Artifacts
+.build/
+DerivedData/
+*.xcresult
+*.xcarchive
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Xcode User Data
+xcuserdata/
+*.xcuserstate
+*.xcuserdatad/
+*.moved-aside
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+
+# Local Signing & Secrets
+Config/Local.xcconfig
+*.mobileprovision
+*.p12
+*.cer
+*.pem
+.env
+.env.*
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride

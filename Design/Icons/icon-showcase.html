@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif);
+    color: var(--foreground);
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 480px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 14px);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .previews {
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    gap: 18px;
+    padding: 8px 0 4px;
+  }
+  .icon-lg {
+    width: 124px;
+    height: 124px;
+    border-radius: 28px;
+    overflow: hidden;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.16), 0 1px 3px rgba(0, 0, 0, 0.08);
+    border: 0.5px solid rgba(128, 128, 128, 0.22);
+    flex-shrink: 0;
+  }
+  .icon-sm-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+  }
+  .icon-sm {
+    width: 56px;
+    height: 56px;
+    border-radius: 13px;
+    overflow: hidden;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+    border: 0.5px solid rgba(128, 128, 128, 0.22);
+  }
+  .icon-lg img, .icon-sm img {
+    width: 100%;
+    height: 100%;
+    display: block;
+    object-fit: cover;
+  }
+  .app-label {
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--muted-foreground);
+    letter-spacing: -0.01em;
+  }
+  .meta {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .title-row {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .badge {
+    font-size: 11px;
+    font-weight: 600;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    color: var(--muted-foreground);
+  }
+  .name {
+    font-size: 14.5px;
+    font-weight: 600;
+    color: var(--foreground);
+  }
+  .desc {
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--muted-foreground);
+  }
+</style>
+</head>
+<body>
+  <div class="grid">
+    <div class="card">
+      <div class="previews">
+        <div class="icon-lg"><img src="icon-1-spoken-blocks.png" alt="Spoken Blocks icon" /></div>
+        <div class="icon-sm-wrap">
+          <div class="icon-sm"><img src="icon-1-spoken-blocks.png" alt="Spoken Blocks home preview" /></div>
+          <span class="app-label">Cadence</span>
+        </div>
+      </div>
+      <div class="meta">
+        <div class="title-row"><span class="badge">01</span><span class="name">Spoken Blocks</span></div>
+        <div class="desc">Warm paper with charcoal blocks, light dashed dividers, and a sliding terracotta sentence block.</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="previews">
+        <div class="icon-lg"><img src="icon-2-voice-cadence.png" alt="Voice Cadence icon" /></div>
+        <div class="icon-sm-wrap">
+          <div class="icon-sm"><img src="icon-2-voice-cadence.png" alt="Voice Cadence home preview" /></div>
+          <span class="app-label">Cadence</span>
+        </div>
+      </div>
+      <div class="meta">
+        <div class="title-row"><span class="badge">02</span><span class="name">Voice Cadence</span></div>
+        <div class="desc">Bold terracotta gradient with five crisp warm-white soundwave bars—high legibility at any size.</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="previews">
+        <div class="icon-lg"><img src="icon-3-page-dot.png" alt="Page and Dot icon" /></div>
+        <div class="icon-sm-wrap">
+          <div class="icon-sm"><img src="icon-3-page-dot.png" alt="Page and Dot home preview" /></div>
+          <span class="app-label">Cadence</span>
+        </div>
+      </div>
+      <div class="meta">
+        <div class="title-row"><span class="badge">03</span><span class="name">Page &amp; Mic</span></div>
+        <div class="desc">Obsidian ground, warm ivory page with dashed divider, and the signature bottom-right terracotta mic.</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="previews">
+        <div class="icon-lg"><img src="icon-4-literary-arc.png" alt="Literary Arc icon" /></div>
+        <div class="icon-sm-wrap">
+          <div class="icon-sm"><img src="icon-4-literary-arc.png" alt="Literary Arc home preview" /></div>
+          <span class="app-label">Cadence</span>
+        </div>
+      </div>
+      <div class="meta">
+        <div class="title-row"><span class="badge">04</span><span class="name">Literary Arc</span></div>
+        <div class="desc">Archival cream paper with a sculptural charcoal C-crescent and twin terracotta soundwave arcs.</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
